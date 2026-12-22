@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PowerLens
+Name[zh_CN]=PowerLens 功耗监测
+Comment=Real-time power and system performance monitor
+Comment[zh_CN]=实时功耗与整机性能监测
+Exec=powerlens --port 8770
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=power;watt;monitor;battery;cpu;

@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PowerLens · 实时功耗与性能监测</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M13 2 4 14h7l-1 8 9-12h-7l1-8Z' fill='%2363f0be'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="static/style.css" />
+</head>
+<body>
+<div class="bg-glow"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#63f0be" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
+      </svg>
+    </div>
+    <div>
+      <h1>PowerLens</h1>
+      <p id="hostLine">正在连接采集器…</p>
+    </div>
+  </div>
+  <div class="topmeta">
+    <span class="pill" id="platformPill">—</span>
+    <span class="pill" id="lanPill">局域网 —</span>
+    <span class="pill" id="fidelityPill">—</span>
+    <span class="pill" id="uptimePill">—</span>
+    <select class="pill select" id="intervalSel" title="采样周期">
+      <option value="0.5">0.5s</option>
+      <option value="1" selected>1s</option>
+      <option value="2">2s</option>
+      <option value="5">5s</option>
+    </select>
+    <span class="conn" id="conn"><i></i><span>连接中</span></span>
+  </div>
+</header>
+
+<main>
+  <!-- 局域网总览：所有设备的检测结果与总功耗 -->
+  <section class="card lan-card" id="lanCard">
+    <div class="card-head">
+      <h2>局域网设备与总功耗</h2>
+      <span class="sub" id="lanStatus">正在发现局域网设备…</span>
+    </div>
+    <div class="lan-stats">
+      <div class="stat stat-hero">
+        <span>全域总功耗</span>
+        <b><em id="lanTotalW">0.0</em><small>W</small></b>
+        <small id="lanModes">—</small>
+      </div>
+      <div class="stat"><span>在线设备</span><b id="lanOnline">—</b><small id="lanPlatforms">—</small></div>
+      <div class="stat"><span>平均 CPU 负载</span><b id="lanAvgCpu">—</b><small id="lanPeakCpu">—</small></div>
+      <div class="stat"><span>内存总占用</span><b id="lanMem">—</b><small id="lanMemSub">—</small></div>
+      <div class="stat"><span>网络吞吐</span><b id="lanNet">—</b><small>↓ 下行 / ↑ 上行 MB/s</small></div>
+      <div class="stat"><span>今日总能耗</span><b id="lanTodayWh">—</b><small id="lanCost">—</small></div>
+    </div>
+    <div class="lan-body">
+      <div class="lan-main">
+        <div class="table-scroll">
+          <table class="lan-table">
+            <thead>
+              <tr>
+                <th>设备</th><th>地址</th><th>平台</th><th>功耗</th>
+                <th>CPU</th><th>内存</th><th>温度</th><th>今日</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="lanRows"></tbody>
+          </table>
+        </div>
+        <div class="lan-controls" id="lanControls">
+          <input id="peerInput" class="lan-input" placeholder="手动添加：192.168.1.5:8770" autocomplete="off" />
+          <button class="btn" id="peerAdd">添加</button>
+          <span class="sep"></span>
+          <input id="scanInput" class="lan-input" placeholder="扫描网段：192.168.1.0/24" autocomplete="off" />
+          <button class="btn" id="scanBtn">扫描</button>
+          <span class="lan-msg" id="lanMsg"></span>
+        </div>
+      </div>
+      <div class="lan-chart">
+        <div class="mini-label"><span>全网功耗趋势</span><span>W · 近 3 分钟</span></div>
+        <canvas id="chartCluster"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <!-- 第一屏：功耗 / CPU / 内存 / 电池 -->
+  <section class="grid hero">
+    <article class="card">
+      <div class="card-head">
+        <h2>实时整机功耗</h2>
+        <span class="badge" id="powerMode">—</span>
+      </div>
+      <div class="power-value"><span id="powerTotal">0.0</span><small>W</small></div>
+      <p class="power-note" id="powerNote">等待采样…</p>
+      <div class="stack" id="powerStack"></div>
+      <ul class="legend" id="powerLegend"></ul>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>CPU</h2>
+        <span class="sub" id="cpuModel" style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">—</span>
+      </div>
+      <div class="ring-wrap">
+        <div class="ring" id="cpuRing" style="--c:#63f0be">
+          <div class="ring-inner"><b id="cpuPct">0</b><span>%</span></div>
+        </div>
+        <div class="kv">
+          <div><span>频率</span><b id="cpuFreq">—</b></div>
+          <div><span>核心 / 线程</span><b id="cpuCores">—</b></div>
+          <div><span>温度</span><b id="cpuTemp">—</b></div>
+          <div><span>负载均值</span><b id="cpuLoad">—</b></div>
+        </div>
+      </div>
+      <div class="core-bars" id="coreBars"></div>
+      <div class="mini-label"><span>逐核占用</span><span id="coreHint">—</span></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>内存</h2>
+        <span class="sub" id="memSub">—</span>
+      </div>
+      <div class="ring-wrap">
+        <div class="ring" id="memRing" style="--c:#6cb8ff">
+          <div class="ring-inner"><b id="memPct">0</b><span>%</span></div>
+        </div>
+        <div class="kv">
+          <div><span>已用</span><b id="memUsed">—</b></div>
+          <div><span>可用</span><b id="memAvail">—</b></div>
+          <div><span>交换分区</span><b id="memSwap">—</b></div>
+          <div><span>进程数</span><b id="procCount">—</b></div>
+        </div>
+      </div>
+      <div class="mini-label"><span>物理内存</span><span id="memTotalLabel">—</span></div>
+      <div class="batt-bar" style="margin-top:8px"><span id="memBar" style="background:linear-gradient(90deg,#6cb8ff,#b690ff)"></span></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>电池与能耗</h2>
+        <span class="sub" id="battState">—</span>
+      </div>
+      <div id="battBody">
+        <div class="energy" style="grid-template-columns:1fr 1fr">
+          <div><span>本次运行能耗</span><b id="sessionWh">0.00 Wh</b></div>
+          <div><span>今日累计</span><b id="todayWh">0.00 Wh</b></div>
+        </div>
+        <div class="energy" style="margin-top:10px">
+          <div><span>今日电费</span><b id="todayCost">¥ 0.000</b></div>
+          <div><span>剩余续航</span><b id="runtime">—</b></div>
+        </div>
+        <div class="mini-label" style="margin-top:12px"><span>历史累计能耗</span><span id="lifeWh">—</span></div>
+      </div>
+    </article>
+  </section>
+
+  <!-- 第二屏：趋势 -->
+  <section class="grid charts">
+    <article class="card chart-card">
+      <div class="card-head"><h2>功耗曲线</h2><span class="sub" id="powerChartSub">W · 近 3 分钟</span></div>
+      <canvas id="chartPower"></canvas>
+    </article>
+    <article class="card chart-card">
+      <div class="card-head"><h2>负载曲线</h2><span class="sub">% · CPU / GPU / 内存</span></div>
+      <canvas id="chartLoad"></canvas>
+    </article>
+    <article class="card chart-card">
+      <div class="card-head"><h2>网络吞吐</h2><span class="sub">MB/s · 下行 / 上行</span></div>
+      <canvas id="chartNet"></canvas>
+    </article>
+  </section>
+
+  <!-- 第三屏：部件明细 -->
+  <section class="grid details">
+    <article class="card">
+      <div class="card-head"><h2>GPU</h2><span class="sub" id="gpuSource">—</span></div>
+      <div id="gpu"></div>
+    </article>
+    <article class="card">
+      <div class="card-head"><h2>磁盘</h2><span class="sub" id="diskIO">—</span></div>
+      <div id="disk"></div>
+    </article>
+    <article class="card">
+      <div class="card-head"><h2>网络</h2><span class="sub" id="netIO">—</span></div>
+      <div id="net"></div>
+    </article>
+    <article class="card">
+      <div class="card-head"><h2>温度 / 风扇</h2><span class="sub" id="thermalMax">—</span></div>
+      <div id="thermal"></div>
+    </article>
+  </section>
+
+  <!-- 第四屏：进程 -->
+  <section class="grid procs">
+    <article class="card">
+      <div class="card-head"><h2>CPU 占用 Top</h2><span class="sub">进程 · 占比</span></div>
+      <table id="topCpu"><tbody></tbody></table>
+    </article>
+    <article class="card">
+      <div class="card-head"><h2>内存占用 Top</h2><span class="sub">进程 · 常驻内存</span></div>
+      <table id="topMem"><tbody></tbody></table>
+    </article>
+  </section>
+
+  <footer>
+    <div>
+      <b>功耗口径</b>：实测 = 电池放电/系统电表；半实测 = CPU 封装功率实测 + 部件模型；估算 = TDP 模型。<br />
+      估算值仅供趋势参考，不作为计费或散热设计依据。
+    </div>
+    <div style="text-align:right">
+      <b>PowerLens</b> <span id="verLabel">v0.1.0</span> · 单文件数据协议 <code>/api/snapshot</code><br />
+      数据仅在本机内存中滚动保存，不上传。
+    </div>
+  </footer>
+</main>
+
+<script src="static/app.js"></script>
+</body>
+</html>

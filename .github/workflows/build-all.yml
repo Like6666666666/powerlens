@@ -1,0 +1,255 @@
+name: Build Installers (exe / dmg / apk)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-all-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ------------------------------------------------------------------ 1. 内核单测
+  test:
+    name: Unit tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: python -m pip install --upgrade pip psutil
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  # ------------------------------------------------------------------ 2. Android APK
+  android:
+    name: Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build APK (aapt2 + javac + d8 + apksigner)
+        run: bash scripts/build_android.sh
+      - name: Verify APK (badging / signature / assets / permissions)
+        run: |
+          set -euo pipefail
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          APK=dist/PowerLens-Android.apk
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package:|^sdkVersion|^targetSdkVersion|^launchable-activity"
+          "$BT/aapt2" dump badging "$APK" | grep -q "package: name='com.powerlens.app'"
+          "$BT/apksigner" verify --verbose "$APK" | grep -E "^Verifies|v2 scheme"
+          unzip -l "$APK" | grep -E "assets/web/(index.html|static/app.js|static/style.css)|classes.dex"
+          # 内嵌面板必须与仓库源码逐字节一致，防止打进旧资源
+          unzip -p "$APK" assets/web/index.html | cmp - powerlens/web/index.html
+          unzip -p "$APK" assets/web/static/app.js | cmp - powerlens/web/app.js
+          unzip -p "$APK" assets/web/static/style.css | cmp - powerlens/web/style.css
+          # 不申请任何权限（不联网、不读存储）
+          if "$BT/aapt2" dump permissions "$APK" | grep -q "uses-permission"; then echo "unexpected permissions"; exit 1; fi
+          echo "APK verify OK: $(sha256sum "$APK" | cut -d' ' -f1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PowerLens-Android-apk
+          path: dist/PowerLens-Android.apk
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ 3. Windows EXE
+  windows:
+    name: Windows EXE
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: python -m pip install --upgrade pip psutil pyinstaller
+      - name: Build PowerLens.exe (PyInstaller onefile)
+        run: >
+          pyinstaller --noconfirm --clean --onefile --console --name PowerLens
+          --paths . --add-data "powerlens/web;web" --collect-submodules psutil
+          powerlens/__main__.py
+      - name: Smoke test packaged exe (CLI + HTTP + LAN cluster)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item dist\PowerLens.exe dist\PowerLens-Windows-x64.exe
+          $exe = ".\dist\PowerLens-Windows-x64.exe"
+          Write-Host "== --version =="
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "exe --version failed ($LASTEXITCODE)" }
+          Write-Host "== --json =="
+          $raw = & $exe --json
+          if ($LASTEXITCODE -ne 0) { throw "exe --json failed ($LASTEXITCODE)" }
+          $json = $raw | ConvertFrom-Json
+          if ($json.host.platform -ne "Windows") { throw "platform mismatch: $($json.host.platform)" }
+          if ($null -eq $json.power.total_w) { throw "power.total_w missing" }
+          Write-Host "CLI OK: platform=$($json.host.platform) power=$($json.power.total_w)W mode=$($json.power.mode) source=$($json.power.source)"
+          Write-Host "== HTTP server =="
+          $proc = Start-Process -FilePath $exe -ArgumentList "--no-browser","--port","8799","--name","CI-Win" -PassThru -WindowStyle Hidden
+          try {
+            $info = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 1
+              try { $info = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/info" -TimeoutSec 2; break } catch {}
+            }
+            if ($null -eq $info) { throw "server did not start on :8799" }
+            if ($info.app -ne "PowerLens") { throw "unexpected /api/info payload" }
+            $snap = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/snapshot" -TimeoutSec 5
+            if ($null -eq $snap.power.total_w) { throw "snapshot missing power.total_w" }
+            if ($snap.host.platform -ne "Windows") { throw "snapshot host mismatch" }
+            $cluster = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/cluster" -TimeoutSec 5
+            if ($cluster.summary.devices_online -lt 1) { throw "cluster reports no online device" }
+            if ($cluster.devices[0].is_self -ne $true) { throw "cluster self device missing" }
+            if ([math]::Abs([double]$cluster.devices[0].power_w - [double]$snap.power.total_w) -gt 0.05) { throw "cluster power != snapshot power" }
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8799/" -TimeoutSec 5
+            if ($resp.StatusCode -ne 200 -or $resp.Content -notmatch "<title>PowerLens") { throw "index.html not served" }
+            $js = (Invoke-WebRequest -Uri "http://127.0.0.1:8799/static/app.js" -TimeoutSec 5).Content
+            if ($js -notmatch "PowerLensNative") { throw "bundled app.js is stale" }
+            $css = (Invoke-WebRequest -Uri "http://127.0.0.1:8799/static/style.css" -TimeoutSec 5).StatusCode
+            if ($css -ne 200) { throw "style.css not served" }
+            $hist = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/history?limit=5" -TimeoutSec 5
+            if ($null -eq $hist) { throw "/api/history failed" }
+            $iv = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8799/api/interval" -ContentType "application/json" -Body '{"interval":1}' -TimeoutSec 5
+            if ($iv.ok -ne $true -or [double]$iv.interval -ne 1.0) { throw "/api/interval POST failed" }
+            Write-Host "HTTP OK: version=$($info.version) power=$($snap.power.total_w)W ($($snap.power.mode)) uptime=$($snap.uptime_s)s cluster_online=$($cluster.summary.devices_online) devices=$($cluster.devices.Count)"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+          Write-Host "== PE header check =="
+          $fs = [System.IO.File]::OpenRead((Resolve-Path $exe))
+          $buf = New-Object byte[] 2
+          [void]$fs.Read($buf, 0, 2); $fs.Close()
+          if ($buf[0] -ne 0x4D -or $buf[1] -ne 0x5A) { throw "not a PE executable" }
+          Get-Item $exe | Select-Object Name, Length
+          Write-Host ("SHA256: " + (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower())
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PowerLens-Windows-x64-exe
+          path: dist/PowerLens-Windows-x64.exe
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ 4. macOS DMG
+  macos:
+    name: macOS DMG (${{ matrix.label }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            label: arm64
+            optional: false
+          - runner: macos-13
+            label: x64
+            optional: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: python3 -m pip install --upgrade pip psutil pyinstaller
+      - name: Build PowerLens.app (PyInstaller onefile + ad-hoc codesign)
+        run: |
+          set -euo pipefail
+          python3 -m PyInstaller --noconfirm --clean --onefile --windowed --name PowerLens \
+            --paths . --add-data "powerlens/web:web" --collect-submodules psutil powerlens/__main__.py
+          codesign --force --deep --sign - dist/PowerLens.app
+          codesign --verify --deep --strict dist/PowerLens.app
+          file dist/PowerLens.app/Contents/MacOS/PowerLens
+          ls -la dist
+      - name: Smoke test app bundle (CLI + HTTP + LAN cluster)
+        run: |
+          set -euo pipefail
+          APP=dist/PowerLens.app/Contents/MacOS/PowerLens
+          "$APP" --version
+          "$APP" --no-browser --port 8799 --name CI-Mac > /tmp/pl.log 2>&1 &
+          APP_PID=$!
+          ok=0
+          for i in $(seq 1 30); do
+            sleep 1
+            if curl -fsS http://127.0.0.1:8799/api/info > /tmp/info.json 2>/dev/null; then ok=1; break; fi
+          done
+          if [ "$ok" != "1" ]; then echo "server did not start"; cat /tmp/pl.log || true; kill $APP_PID 2>/dev/null || true; exit 1; fi
+          python3 - <<'PY'
+          import json, urllib.request
+          def get(p):
+              return json.load(urllib.request.urlopen("http://127.0.0.1:8799" + p, timeout=5))
+          info = get("/api/info")
+          snap = get("/api/snapshot")
+          cl = get("/api/cluster")
+          assert info["app"] == "PowerLens", info
+          assert snap["host"]["platform"] == "Darwin", snap["host"]
+          assert snap["power"]["total_w"] > 0, snap["power"]
+          assert snap["power"]["mode"] in ("measured", "hybrid", "estimated"), snap["power"]["mode"]
+          assert cl["summary"]["devices_online"] >= 1, cl["summary"]
+          assert abs(cl["devices"][0]["power_w"] - snap["power"]["total_w"]) < 0.05, cl["devices"][0]
+          html = urllib.request.urlopen("http://127.0.0.1:8799/", timeout=5).read().decode("utf-8")
+          assert "<title>PowerLens" in html
+          assert "PowerLensNative" in urllib.request.urlopen("http://127.0.0.1:8799/static/app.js", timeout=5).read().decode("utf-8")
+          print("macOS smoke OK:", info["version"], snap["host"]["platform"], snap["power"]["total_w"], snap["power"]["mode"], snap["power"]["source"], "cluster_online=", cl["summary"]["devices_online"])
+          PY
+          "$APP" --json > /tmp/one.json
+          python3 -c "import json;d=json.load(open('/tmp/one.json'));print('macOS --json OK:', d['host']['platform'], d['power']['total_w'])"
+          kill $APP_PID 2>/dev/null || true
+          wait $APP_PID 2>/dev/null || true
+          echo "---- app log ----"; head -30 /tmp/pl.log || true
+      - name: Create and verify DMG
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          STAGE="dist/dmg-stage"
+          rm -rf "$STAGE" && mkdir -p "$STAGE"
+          cp -R dist/PowerLens.app "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          DMG="dist/PowerLens-macOS-${ARCH}.dmg"
+          hdiutil create -volname "PowerLens" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG"
+          MNT="$(mktemp -d)/PowerLens"
+          hdiutil attach "$DMG" -nobrowse -mountpoint "$MNT"
+          test -x "$MNT/PowerLens.app/Contents/MacOS/PowerLens"
+          "$MNT/PowerLens.app/Contents/MacOS/PowerLens" --version
+          hdiutil detach "$MNT"
+          ls -lh "$DMG"
+          echo "SHA256: $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PowerLens-macOS-${{ matrix.label }}-dmg
+          path: dist/PowerLens-macOS-*.dmg
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ 5. Tag 发布
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "powerlens"
+version = "0.1.0"
+description = "跨平台实时功耗与整机性能监测（Windows / macOS / Linux / Android / HarmonyOS）"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "PowerLens" }]
+keywords = ["power", "monitor", "telemetry", "rapl", "battery", "performance"]
+dependencies = ["psutil>=5.9.0"]
+
+[project.optional-dependencies]
+dev = ["pyinstaller>=6.0", "pytest>=7.0"]
+
+[project.scripts]
+powerlens = "powerlens.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["powerlens*"]
+
+[tool.setuptools.package-data]
+powerlens = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
