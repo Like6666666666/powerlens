@@ -123,6 +123,38 @@ pip install -e .
 powerlens --port 8770
 ```
 
+## 安装包与自动化工作流（.exe / .dmg / .apk）
+
+仓库自带 GitHub Actions 工作流 [`.github/workflows/build-all.yml`](.github/workflows/build-all.yml)，
+每次推送 `main`、打 `v*` 标签或手动 `workflow_dispatch` 都会自动完成「单测 → 三端打包 → 打包后冒烟测试 → 上传产物」：
+
+| 安装包 | 产物名 | 制作方式 | 打包后自动测试（在真实 Windows / macOS Runner 上） |
+| --- | --- | --- | --- |
+| Windows 10/11 | `PowerLens-Windows-x64.exe` | PyInstaller onefile（`--paths . --add-data "powerlens/web;web" --collect-submodules psutil`） | 跑 `--version` / `--json`；启动后台服务后请求 `/api/info`、`/api/snapshot`、`/api/cluster`、`/api/history`、`POST /api/interval`、首页与 `/static/app.js|style.css`；校验 PE 头 |
+| macOS 12+ | `PowerLens-macOS-arm64.dmg`、`PowerLens-macOS-x64.dmg` | PyInstaller **onedir** → `PowerLens.app`（`--windowed`，ad-hoc `codesign -`）→ 含「应用程序」快捷方式的 UDZO DMG | 挂载 DMG → `codesign --verify --deep --strict` → `--version` → 启动 app 跑完整 HTTP/集群/静态资源断言 → `--json`；退出后 `hdiutil verify` |
+| Android 8+ | `PowerLens-Android.apk` | 不依赖 Gradle：`aapt2 + javac + d8 + zipalign + apksigner`（`scripts/build_android.sh`），仓库自带调试证书保证签名稳定可覆盖安装 | `aapt2 dump badging` 校验包名/入口 Activity/minSdk；`apksigner verify`；确认 `assets/web/*` 与仓库源码逐字节一致；确认 0 个 `uses-permission` |
+
+Android 包不是「浏览器套壳远程页面」：它是原生 `Activity + WebView`，
+内嵌同一套 `web/` 面板，由 `SnapshotCollector.java` 用系统 API（`/proc/stat`、`ActivityManager.MemoryInfo`、
+`StatFs`、`TrafficStats`、`BatteryManager` 电压×电流、`/sys/class/thermal`）采集并注入 `window.PowerLensNative.snapshot()`；
+**不申请任何权限、不联网**，断网也能用。离电时用电池放电实测整机功率（`measured`），充电中或读不到电流时回落模型估算（`estimated`）。
+注意：Android 单机无法加入桌面的局域网聚合（APK 不监听 HTTP/UDP），局域网多机总功耗仍需各机运行桌面端 / Termux 版。
+
+macOS 包为 ad-hoc 签名（未走 Apple 公证），从浏览器下载后首次打开若提示「无法验证开发者 / 已损坏」：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/PowerLens.app   # 或右键 → 打开
+```
+
+工作流在本次交付中实际跑出的问题与修复（都是封装后测试抓到的）：
+
+1. **同机多实例发现后一直离线**（Linux Runner 单测失败）：广播信标经网卡返回时源 IP 是本机网卡 IP，
+   节点随后去拉 `http://<网卡IP>:port`，而只监听 `127.0.0.1` 的实例（CI、单机多开）拒绝连接 → 永远离线。
+   修复：`lan.py` 识别源 IP 属于本机网卡时改用 `127.0.0.1` 拉取，并补了回归测试；真实局域网跨机不受影响。
+2. **macOS 冒烟断言写错 + onefile `.app` 启动慢**：`platform` 字段值是 `macOS` 而非 `Darwin`（改断言 `platform_id == "macos"`）；
+   PyInstaller 已弃用 `onefile + windowed` 的 `.app`，改用 `onedir` 后启动不再解压到临时目录，冷启动等待放宽到 90 秒。
+3. **Windows 非 UTF-8 控制台**：`cli.py` 启动时把 stdout/stderr 重配为 UTF-8（`errors="replace"`），避免英文系统 cp1252 打印中文报错。
+
 ## 平台支持矩阵
 
 | 平台 | 运行方式 | 功耗来源 | 保真度 | 开箱可用 |
@@ -130,7 +162,7 @@ powerlens --port 8770
 | Windows 10/11 | Python 3.9+ / 打包 exe | WMI `root/wmi:BatteryStatus` 放电功率 | 实测（离电） | ✅ |
 | macOS 12+ | Python 3.9+ / .app | `ioreg AppleSmartBattery` 电压×电流 | 实测（离电） | ✅ |
 | Linux（含国产发行版） | Python 3.9+ | `/sys/class/powercap` RAPL、`/sys/class/power_supply` | 半实测 / 实测 | ✅ |
-| Android 8+ | Termux 直接跑；或 Kotlin 壳 | sysfs 电池电流电压 | 实测 | ✅ Termux |
+| Android 8+ | **原生 APK**（WebView + SnapshotCollector，0 权限）；或 Termux | `BatteryManager` 电压×电流 / sysfs | 实测（离电） | ✅ APK / Termux |
 | HarmonyOS | ArkTS 壳 + `/api` 协议 | `@ohos.batteryInfo` | 实测 | 🔶 需壳 |
 | iOS 14+ | Swift 壳 + `/api` 协议 | `UIDevice` 电量/热状态（系统不开放整机功率） | 估算 | 🔶 需壳 |
 
@@ -149,10 +181,26 @@ powerlens/
 │   ├── providers/        # cpu / memory / disk / network / gpu / thermal / processes
 │   ├── power/            # rapl / battery / estimator / manager（功耗核心）
 │   └── web/              # 面板：index.html + style.css + app.js
+├── android/              # 原生 APK 壳：AndroidManifest + MainActivity + SnapshotCollector + 调试证书
+├── .github/workflows/    # build-all.yml：单测 → Windows exe / macOS dmg / Android apk → 冒烟测试 → Release
 ├── docs/                 # 截图、协议、跨平台打包
 ├── packaging/            # PyInstaller spec、desktop、systemd
-├── scripts/run.sh
-└── tests/                # test_smoke.py（10 项）+ test_lan.py（12 项）
+├── scripts/              # run.sh、build_android.sh
+└── tests/                # test_smoke.py（10 项）+ test_lan.py（13 项）
+```
+
+本地构建安装包：
+
+```bash
+# Android APK（需要 JDK 17 + Android SDK build-tools 34 + platform 34）
+ANDROID_HOME=~/android-sdk JAVA_HOME=~/jdk17 bash scripts/build_android.sh   # → dist/PowerLens-Android.apk
+
+# Windows exe（在 Windows 上）
+pyinstaller --noconfirm --clean --onefile --console --name PowerLens --paths . --add-data "powerlens/web;web" --collect-submodules psutil powerlens/__main__.py
+
+# macOS .app + DMG（在 macOS 上）
+python3 -m PyInstaller --noconfirm --clean --onedir --windowed --name PowerLens --osx-bundle-identifier com.powerlens.app --paths . --add-data "powerlens/web:web" --collect-submodules psutil powerlens/__main__.py
+codesign --force --deep --sign - dist/PowerLens.app
 ```
 
 ## 验证状态
@@ -165,6 +213,10 @@ powerlens/
 | 面板交互（无头浏览器） | 3 台设备正常渲染；手动添加不可达设备显示离线并可移除；手机视图表格可横向滚动 |
 | HTTP + SSE 并发 | 3 个客户端同时订阅无丢帧 |
 | PyInstaller 6.22 构建 | 通过，产物启动后接口与面板正常 |
+| GitHub Actions 工作流 | 单测 23 项 → Android APK / Windows EXE / macOS DMG(arm64+x64) 全部构建成功，三端打包后冒烟测试通过（详见 Actions） |
+| Android 原生 APK | 49 KB；`aapt2` 校验包名 `com.powerlens.app`、minSdk 26、targetSdk 34；v2/v3 签名通过；无任何权限；内嵌面板与源码逐字节一致 |
+| Android 桥接模式前端 | 无头 Chromium 模拟 `PowerLensNative.snapshot()`：实测 5.8 W、电量/续航/分项/逐核/温度/集群卡片全部渲染，0 个 JS 报错（截图 `docs/screenshot-android*.png`） |
+| 打包发现并修复的 Bug | ① 同机多实例发现后仍用网卡 IP 拉取导致离线（`lan.py` 已修 + 回归测试）；② macOS 冒烟断言 `Darwin` 应为 `platform_id=macos`、`.app` 改 onedir；③ Windows 非 UTF-8 控制台中文输出编码 |
 | 实机电池 / RAPL 读数 | 本仓库开发环境为容器（无电池、无 powercap），走估算分支；读取器逻辑按各平台 sysfs/WMI/ioreg 规范实现 |
 | 截图来源 | 上述容器环境，因此角标显示“模型估算”，属预期行为 |
 
@@ -192,6 +244,8 @@ HTTP 快照 / 信息 / 历史 / 首页 / 静态资源、目录穿越拦截；
 - UDP 广播不跨 VLAN / 路由器隔离，部分企业 Wi-Fi 开启 AP 隔离也会拦截；此时用「手动添加」或「扫描网段」。
 - 网段扫描仅支持 IPv4，最多 /22（1024 个地址）；只把 `/api/info` 返回 `app=PowerLens` 的主机加入设备列表。
 - 跨设备内存/网络/CPU 是直接求和或算术平均，不是加权平均；不同时区机器「今日能耗」各按本机日期统计。
+- Android APK 为单机离线版：不监听 HTTP/UDP，不能参与桌面端的局域网聚合；WebView 需系统 Android System WebView（Android 8+ 默认自带）。
+- 安装包均为自签名（Windows exe 无签名、macOS ad-hoc、Android 调试证书），首次运行会被 SmartScreen / Gatekeeper / 系统安装器提示，属预期。
 
 ## 后续可以加
 

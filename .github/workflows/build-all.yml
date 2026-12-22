@@ -151,7 +151,7 @@ jobs:
           - runner: macos-latest
             label: arm64
             optional: false
-          - runner: macos-13
+          - runner: macos-15-intel
             label: x64
             optional: true
     runs-on: ${{ matrix.runner }}
