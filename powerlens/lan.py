@@ -69,6 +69,19 @@ def _local_ip() -> str:
     return "127.0.0.1"
 
 
+def _own_ipv4s() -> set[str]:
+    """本机所有 IPv4 地址（含 127.0.0.1），用于识别“同机多实例”收到的信标。"""
+    ips = {"127.0.0.1"}
+    try:
+        for addrs in psutil.net_if_addrs().values():
+            for ad in addrs:
+                if ad.family == socket.AF_INET and ad.address:
+                    ips.add(ad.address)
+    except (OSError, AttributeError):
+        pass
+    return ips
+
+
 def _broadcast_targets() -> list[str]:
     targets = {"255.255.255.255", "127.255.255.255"}
     try:
@@ -158,6 +171,7 @@ class LanManager:
         self.enabled = bool(enabled)
         self.udp_error: str | None = None
         self._self_ip = _local_ip()
+        self._own_ips = _own_ipv4s()
 
         self._peers: dict[str, dict] = {}
         self._lock = threading.RLock()
@@ -252,6 +266,10 @@ class LanManager:
 
     def _on_beacon(self, payload: dict, ip: str) -> None:
         now = time.time()
+        # 同机多实例场景：信标经 eth0 广播回来时源地址是本机网卡 IP，此时改用回环地址拉取，
+        # 既避免绕一圈网卡/防火墙，也兼容只监听 127.0.0.1 的实例（如 CI、单机多开测试）。
+        if ip in self._own_ips:
+            ip = "127.0.0.1"
         node_id = payload["node_id"]
         port = int(payload["http_port"])
         name = str(payload.get("name") or ip)[:64]
@@ -284,6 +302,8 @@ class LanManager:
                     "error": None,
                 }
                 self._peers[node_id] = entry
+            if entry.get("ip") != ip and ip == "127.0.0.1":
+                entry["ip"] = ip  # 先前记录的是本机网卡 IP，升级为回环地址
             entry["name"] = name
             entry["platform"] = platform_id
             entry["platform_label"] = platform_label
