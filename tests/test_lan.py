@@ -281,3 +281,19 @@ class DiscoveryIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SameHostDiscoveryTests(unittest.TestCase):
+    """同机多实例：信标经网卡广播返回（源地址为本机 IP）时应改用回环地址拉取。"""
+
+    def test_beacon_from_own_nic_ip_maps_to_loopback(self):
+        with home(tempfile.mkdtemp(prefix="powerlens-samehost-")):
+            lan = LanManager(Collector(interval=1.0), 8799, node_name="Local", udp_port=free_udp_port(), enabled=False)
+            lan._own_ips = {"127.0.0.1", "192.168.50.10"}
+            base = {"app": "PowerLens", "name": "Peer", "http_port": 8811, "platform": "linux"}
+            lan._on_beacon(dict(base, node_id="peer-same-host"), "192.168.50.10")
+            lan._on_beacon(dict(base, node_id="peer-remote", http_port=8812), "192.168.50.77")
+            self.assertEqual(lan._peers["peer-same-host"]["ip"], "127.0.0.1")
+            self.assertEqual(lan._peers["peer-remote"]["ip"], "192.168.50.77")
+            # 后续若直接收到回环信标，也不应把已升级的地址改回去
+            lan._on_beacon(dict(base, node_id="peer-same-host"), "127.0.0.1")
+            self.assertEqual(lan._peers["peer-same-host"]["ip"], "127.0.0.1")

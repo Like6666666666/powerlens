@@ -163,14 +163,17 @@ jobs:
           python-version: "3.12"
       - name: Install deps
         run: python3 -m pip install --upgrade pip psutil pyinstaller
-      - name: Build PowerLens.app (PyInstaller onefile + ad-hoc codesign)
+      - name: Build PowerLens.app (PyInstaller onedir + ad-hoc codesign)
         run: |
           set -euo pipefail
-          python3 -m PyInstaller --noconfirm --clean --onefile --windowed --name PowerLens \
+          # .app 必须用 onedir：onefile+windowed 在 PyInstaller 6 已弃用，且每次启动都要解压到临时目录
+          python3 -m PyInstaller --noconfirm --clean --onedir --windowed --name PowerLens \
+            --osx-bundle-identifier com.powerlens.app \
             --paths . --add-data "powerlens/web:web" --collect-submodules psutil powerlens/__main__.py
           codesign --force --deep --sign - dist/PowerLens.app
           codesign --verify --deep --strict dist/PowerLens.app
           file dist/PowerLens.app/Contents/MacOS/PowerLens
+          du -sh dist/PowerLens.app
           ls -la dist
       - name: Smoke test app bundle (CLI + HTTP + LAN cluster)
         run: |
@@ -179,34 +182,39 @@ jobs:
           "$APP" --version
           "$APP" --no-browser --port 8799 --name CI-Mac > /tmp/pl.log 2>&1 &
           APP_PID=$!
+          cleanup() { kill $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true; }
+          trap cleanup EXIT
           ok=0
-          for i in $(seq 1 30); do
+          for i in $(seq 1 90); do
             sleep 1
-            if curl -fsS http://127.0.0.1:8799/api/info > /tmp/info.json 2>/dev/null; then ok=1; break; fi
+            if curl --max-time 3 -fsS http://127.0.0.1:8799/api/info > /dev/null 2>&1; then ok=1; break; fi
+            if ! kill -0 $APP_PID 2>/dev/null; then echo "app exited early"; break; fi
           done
-          if [ "$ok" != "1" ]; then echo "server did not start"; cat /tmp/pl.log || true; kill $APP_PID 2>/dev/null || true; exit 1; fi
+          if [ "$ok" != "1" ]; then echo "server did not start"; cat /tmp/pl.log || true; exit 1; fi
           python3 - <<'PY'
           import json, urllib.request
           def get(p):
-              return json.load(urllib.request.urlopen("http://127.0.0.1:8799" + p, timeout=5))
+              return json.load(urllib.request.urlopen("http://127.0.0.1:8799" + p, timeout=8))
           info = get("/api/info")
           snap = get("/api/snapshot")
           cl = get("/api/cluster")
           assert info["app"] == "PowerLens", info
-          assert snap["host"]["platform"] == "Darwin", snap["host"]
+          assert info["version"] == "0.1.0", info
+          assert snap["host"]["platform_id"] == "macos", snap["host"]
           assert snap["power"]["total_w"] > 0, snap["power"]
           assert snap["power"]["mode"] in ("measured", "hybrid", "estimated"), snap["power"]["mode"]
           assert cl["summary"]["devices_online"] >= 1, cl["summary"]
           assert abs(cl["devices"][0]["power_w"] - snap["power"]["total_w"]) < 0.05, cl["devices"][0]
-          html = urllib.request.urlopen("http://127.0.0.1:8799/", timeout=5).read().decode("utf-8")
+          html = urllib.request.urlopen("http://127.0.0.1:8799/", timeout=8).read().decode("utf-8")
           assert "<title>PowerLens" in html
-          assert "PowerLensNative" in urllib.request.urlopen("http://127.0.0.1:8799/static/app.js", timeout=5).read().decode("utf-8")
-          print("macOS smoke OK:", info["version"], snap["host"]["platform"], snap["power"]["total_w"], snap["power"]["mode"], snap["power"]["source"], "cluster_online=", cl["summary"]["devices_online"])
+          js = urllib.request.urlopen("http://127.0.0.1:8799/static/app.js", timeout=8).read().decode("utf-8")
+          assert "PowerLensNative" in js
+          print("macOS smoke OK:", info["version"], snap["host"]["platform"], snap["host"]["release"], snap["power"]["total_w"], snap["power"]["mode"], snap["power"]["source"], "cluster_online=", cl["summary"]["devices_online"], "devices=", len(cl["devices"]))
           PY
           "$APP" --json > /tmp/one.json
-          python3 -c "import json;d=json.load(open('/tmp/one.json'));print('macOS --json OK:', d['host']['platform'], d['power']['total_w'])"
-          kill $APP_PID 2>/dev/null || true
-          wait $APP_PID 2>/dev/null || true
+          python3 -c "import json;d=json.load(open('/tmp/one.json'));print('macOS --json OK:', d['host']['platform'], d['power']['total_w'], d['power']['mode'])"
+          cleanup
+          trap - EXIT
           echo "---- app log ----"; head -30 /tmp/pl.log || true
       - name: Create and verify DMG
         run: |
@@ -222,6 +230,7 @@ jobs:
           MNT="$(mktemp -d)/PowerLens"
           hdiutil attach "$DMG" -nobrowse -mountpoint "$MNT"
           test -x "$MNT/PowerLens.app/Contents/MacOS/PowerLens"
+          codesign --verify --deep --strict "$MNT/PowerLens.app"
           "$MNT/PowerLens.app/Contents/MacOS/PowerLens" --version
           hdiutil detach "$MNT"
           ls -lh "$DMG"
