@@ -126,7 +126,8 @@ powerlens --port 8770
 ## 安装包与自动化工作流（.exe / .dmg / .apk）
 
 仓库自带 GitHub Actions 工作流 [`.github/workflows/build-all.yml`](.github/workflows/build-all.yml)，
-每次推送 `main`、打 `v*` 标签或手动 `workflow_dispatch` 都会自动完成「单测 → 三端打包 → 打包后冒烟测试 → 上传产物」：
+每次推送 `main`、打 `v*` 标签或手动 `workflow_dispatch` 都会自动完成「单测 → 三端打包 → 打包后冒烟测试 → 上传产物」；
+打 `v*` 标签时额外生成 `SHA256SUMS.txt` 并发布到 GitHub Release（当前版本：**[v0.1.0](https://github.com/Like6666666666/powerlens/releases/tag/v0.1.0)**）：
 
 | 安装包 | 产物名 | 制作方式 | 打包后自动测试（在真实 Windows / macOS Runner 上） |
 | --- | --- | --- | --- |
