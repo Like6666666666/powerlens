@@ -10,3 +10,4 @@ dist/
 *.egg-info/
 android/assets/
 android/powerlens-debug.keystore.bak
+release/
